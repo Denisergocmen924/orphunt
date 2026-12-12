@@ -1,0 +1,591 @@
+#!/usr/bin/env bash
+# orphunt - find files that no package manager owns.
+#
+# orphunt only looks. It never deletes anything.
+# Home page: see REPO below.
+
+set -uo pipefail
+
+VERSION="1.0.0"
+
+# ---------------------------------------------------------------------------
+# Update settings. Change REPO to your GitHub "user/repo" before you release.
+# Updates come ONLY from this one place, over HTTPS, and must be signed.
+# ---------------------------------------------------------------------------
+REPO="Denisergocmen924/orphunt"
+BRANCH="main"
+UPDATE_HOST="https://raw.githubusercontent.com"
+CHECK_EVERY_SECONDS=86400   # check for updates at most once a day
+SHOW=10                     # how many lines per section on screen
+
+# ---------------------------------------------------------------------------
+# Who is the real user? (also correct when started with sudo)
+# ---------------------------------------------------------------------------
+if [ "$EUID" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+  REAL_USER="$SUDO_USER"
+  REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
+else
+  REAL_USER="$(id -un)"
+  REAL_HOME="$HOME"
+fi
+REAL_HOME="${REAL_HOME:-$HOME}"
+STATE_DIR="$REAL_HOME/.local/state/orphunt"
+KEYRING="$REAL_HOME/.local/share/orphunt/trusted.gpg"
+REPORT="$REAL_HOME/orphunt-report.txt"
+
+# ---------------------------------------------------------------------------
+# Output helpers: everything goes to the screen AND to the report file.
+# ---------------------------------------------------------------------------
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\e[1m'; D=$'\e[2m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; N=$'\e[0m'
+else
+  B=''; D=''; R=''; G=''; Y=''; N=''
+fi
+
+REPORT_TMP=""
+out()  { printf '%s\n' "$*"; [ -n "$REPORT_TMP" ] && printf '%s\n' "$*" >>"$REPORT_TMP"; return 0; }
+outc() { local c="$1"; shift; printf '%s%s%s\n' "$c" "$*" "$N"; [ -n "$REPORT_TMP" ] && printf '%s\n' "$*" >>"$REPORT_TMP"; return 0; }
+rep()  { [ -n "$REPORT_TMP" ] && printf '%s\n' "$*" >>"$REPORT_TMP"; return 0; }
+info() { printf '%s%s%s\n' "$D" "$*" "$N" >&2; }
+err()  { printf '%s%s%s\n' "$R" "$*" "$N" >&2; }
+ok()   { outc "$G" "  ✓ $*"; }
+warn() { outc "$Y" "  ! $*"; }
+tip()  { outc "$D" "  → $*"; }
+
+section() { out ""; outc "$B" "[$1/5] $2"; }
+
+# Print lines from stdin: the first $SHOW on screen, all of them in the report.
+list_items() {
+  local n=0 line
+  while IFS= read -r line; do
+    n=$((n + 1))
+    if [ "$n" -le "$SHOW" ]; then out "    $line"; else rep "    $line"; fi
+  done
+  if [ "$n" -gt "$SHOW" ]; then
+    printf '    %s... and %d more (see the report)%s\n' "$D" $((n - SHOW)) "$N"
+  fi
+}
+
+human_size() { du -sh -- "$1" 2>/dev/null | cut -f1; }
+days_old()   { echo $(( ( $(date +%s) - $(stat -c %Y -- "$1") ) / 86400 )); }
+have()       { command -v "$1" >/dev/null 2>&1; }
+
+# ---------------------------------------------------------------------------
+# The list of every file that dpkg knows about.
+# dpkg keeps one ".list" file per package. We add three extra sources:
+#   - usrmerge: a package may list /bin/x while the file is /usr/bin/x
+#   - diversions: files that dpkg moved on purpose
+#   - alternatives: links like /usr/bin/editor
+# ---------------------------------------------------------------------------
+build_owned_list() {
+  {
+    cat /var/lib/dpkg/info/*.list 2>/dev/null
+    dpkg-divert --list 2>/dev/null \
+      | sed -n -E 's/^(local )?diversion of ([^ ]+) to ([^ ]+).*/\2\n\3/p'
+    grep -h '^/' /var/lib/dpkg/alternatives/* 2>/dev/null
+  } | sed -E -e 'p' -e 's#^/(bin|sbin|lib|lib32|lib64|libx32)(/|$)#/usr/\1\2#' \
+    | LC_ALL=C sort -u
+}
+
+# Files that the system makes by itself. Nobody "owns" them, but they are
+# normal, so we hide them. One pattern per line (extended regex).
+GENERATED_LIST='
+# Python byte code
+/__pycache__/
+\.pyc$
+# Kernel module indexes (depmod) and modules built by DKMS
+^/usr/lib/modules/[^/]+/modules\.
+/updates/dkms/
+# Ubuntu links the NVIDIA kernel modules when a kernel is installed
+^/usr/lib/modules/[^/]+/kernel/nvidia-[0-9][^/]*/
+# Made by the NVIDIA driver tools (gpu-manager, prime-select)
+^/usr/lib/modprobe\.d/nvidia-(kms|runtimepm)\.conf$
+^/usr/share/X11/xorg\.conf\.d/11-nvidia-offload\.conf$
+# Caches: icons, mime types, schemas, GTK, GIO, fonts, VLC, Java ...
+icon-theme\.cache$
+^/usr/share/mime/
+gschemas\.compiled$
+/loaders\.cache$
+/immodules\.cache$
+/giomodule\.cache$
+mimeinfo\.cache$
+/fonts\.(dir|scale|alias)$
+/encodings\.dir$
+/\.uuid$
+/vlc/plugins/plugins\.dat$
+/gconv-modules\.cache$
+^/usr/share/X11/xkb/compiled/
+\.jsa$
+^/usr/share/info/dir(\.old)?$
+^/usr/lib/locale/locale-archive$
+^/usr/lib/udev/hwdb\.bin$
+# Made by snapd for installed snaps
+^/usr/share/polkit-1/actions/snap\.
+# Left by the Ubuntu installer
+^/usr/share/glib-2\.0/schemas/[0-9]+_ubuntu-desktop-installer
+'
+GENERATED_RE="$(printf '%s\n' "$GENERATED_LIST" | grep -v -e '^#' -e '^$' | paste -s -d '|')"
+
+# filter_untracked <untracked list> <owned list>
+# Prints only the real findings. It hides:
+#   - files the system makes by itself (GENERATED_RE)
+#   - links to a file that a package owns (made by install scripts or ldconfig)
+#   - links to /dev/null (systemd "masks" made by packages)
+#   - CUPS backends that are copies of a package's backend-available file
+filter_untracked() {
+  local list="$1" owned="$2" tmp f t
+  tmp="$(mktemp -d)"
+  grep -Ev "$GENERATED_RE" "$list" >"$tmp/kept"
+  : >"$tmp/hide"
+  while IFS= read -r f; do
+    [ -L "$f" ] || continue
+    t="$(readlink -f -- "$f" 2>/dev/null)" || continue
+    printf '%s\t%s\n' "$f" "$t"
+  done <"$tmp/kept" >"$tmp/links"
+  cut -f2 "$tmp/links" | LC_ALL=C sort -u >"$tmp/targets"
+  { LC_ALL=C comm -12 "$tmp/targets" "$owned"; echo /dev/null; } >"$tmp/good_targets"
+  awk -F'\t' 'NR==FNR {ok[$0]=1; next} ($2 in ok) {print $1}' \
+    "$tmp/good_targets" "$tmp/links" >>"$tmp/hide"
+  grep '^/usr/lib/cups/backend/' "$tmp/kept" | while IFS= read -r f; do
+    grep -q -x -F -- "/usr/lib/cups/backend-available/${f##*/}" "$owned" && printf '%s\n' "$f"
+  done >>"$tmp/hide"
+  LC_ALL=C sort -u -o "$tmp/hide" "$tmp/hide"
+  LC_ALL=C comm -23 "$tmp/kept" "$tmp/hide"
+  rm -rf "$tmp"
+}
+
+# ---------------------------------------------------------------------------
+# [1/5] Leftover settings of removed packages (dpkg state "rc")
+# ---------------------------------------------------------------------------
+C_RC=0
+scan_rc() {
+  section 1 "Leftover settings of removed packages"
+  local pkgs
+  pkgs="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1=="rc"{print $2}')"
+  if [ -z "$pkgs" ]; then ok "Nothing found."; return; fi
+  C_RC="$(printf '%s\n' "$pkgs" | wc -l)"
+  warn "$C_RC removed package(s) still have settings files:"
+  printf '%s\n' "$pkgs" | while IFS= read -r p; do
+    case "$p" in
+      grub-*|shim*|systemd-boot*) printf '%-45s %s\n' "$p" "keep it (boot loader)" ;;
+      *)                          printf '%s\n' "$p" ;;
+    esac
+  done | list_items
+  tip "Fix: sudo apt purge <name>   (read the list before you say Y)"
+}
+
+# ---------------------------------------------------------------------------
+# [2/5] Software installed by hand (/usr/local and /opt)
+# ---------------------------------------------------------------------------
+C_HAND=0
+scan_hand() {
+  section 2 "Software you installed by hand (/usr/local, /opt)"
+  local owned="$1" found tmp
+  tmp="$(mktemp)"
+
+  # /usr/local: commands one by one, other things grouped by folder
+  if [ -d /usr/local ]; then
+    find /usr/local -xdev \( -type f -o -type l \) 2>/dev/null \
+      | grep -Ev '/__pycache__/|\.pyc$' \
+      | awk -F/ '
+          BEGIN { split("bin sbin lib lib64 include share etc games man src libexec", a, " ")
+                  for (i in a) std[a[i]] = 1 }
+          NF == 4                 { print "file      /" $2 "/" $3 "/" $4; next }
+          !($4 in std)            { print "folder    /" $2 "/" $3 "/" $4; next }
+          $4=="bin" || $4=="sbin" { print "command   /" $2 "/" $3 "/" $4 "/" $5; next }
+          $4=="lib" && $5 ~ /^python3/ && ($6=="dist-packages" || $6=="site-packages") && NF >= 7 {
+            print "folder    /" $2 "/" $3 "/" $4 "/" $5 "/" $6 "  (pip manages this: pip list --outdated)"; next }
+          $4=="lib" && $5=="node_modules" {
+            print "folder    /" $2 "/" $3 "/" $4 "/" $5 "  (npm manages this: npm outdated -g)"; next }
+          NF >= 6                 { print "folder    /" $2 "/" $3 "/" $4 "/" $5 }
+          NF == 5                 { print "file      /" $2 "/" $3 "/" $4 "/" $5 }' \
+      | LC_ALL=C sort -u >>"$tmp"
+  fi
+
+  # /opt: one line per top folder, but only if dpkg does not own it
+  local d
+  for d in /opt/*; do
+    [ -e "$d" ] || continue
+    if grep -q -F -x -- "$d" "$owned" || grep -q -F -- "$d/" "$owned"; then continue; fi
+    # skip empty folders (programs often make them at run time)
+    [ -n "$(find "$d" -xdev \( -type f -o -type l \) -print -quit 2>/dev/null)" ] || continue
+    printf 'folder    %s  (%s)\n' "$d" "$(human_size "$d")" >>"$tmp"
+  done
+
+  C_HAND="$(wc -l <"$tmp")"
+  if [ "$C_HAND" -eq 0 ]; then ok "Nothing found."; rm -f "$tmp"; return; fi
+  warn "apt does not manage these. Update them yourself (or with the tool shown):"
+  list_items <"$tmp"
+  rm -f "$tmp"
+}
+
+# ---------------------------------------------------------------------------
+# [3/5] AppImages (no manager at all, so no automatic updates)
+# ---------------------------------------------------------------------------
+C_APPIMG=0
+is_appimage() {
+  # An AppImage is an ELF file with the letters "AI" at byte 8.
+  [ -f "$1" ] && [ -r "$1" ] || return 1
+  [ "$(head -c 4 -- "$1" 2>/dev/null | od -An -c | tr -d ' ')" = '177ELF' ] || return 1
+  [ "$(od -An -c -j 8 -N 2 -- "$1" 2>/dev/null | tr -d ' ')" = 'AI' ]
+}
+
+scan_appimages() {
+  section 3 "AppImages (nobody updates them for you)"
+  local h="$REAL_HOME" tmp f age
+  tmp="$(mktemp)"
+  {
+    # every file named *.AppImage in the home folder (big tool folders skipped)
+    find "$h" -xdev \( -path "$h/.cache" -o -path "$h/snap" -o -path "$h/.var" \
+        -o -path "$h/.local/share/Steam" -o -path "$h/.steam" -o -path "$h/.local/share/Trash" \
+        -o -path "$h/.cargo" -o -path "$h/.rustup" -o -path "$h/.npm" -o -path "$h/.gradle" \
+        -o -path "$h/.pub-cache" -o -name node_modules -o -name .git \) -prune \
+        -o -type f -iname '*.appimage' -print 2>/dev/null
+    # big files in the usual places, even with another name
+    for d in "$h/Applications" "$h/Downloads" "$h/Desktop" "$h/bin" "$h/.local/bin" /opt; do
+      [ -d "$d" ] && find "$d" -xdev -maxdepth 3 -type f -size +1M 2>/dev/null
+    done
+  } | LC_ALL=C sort -u | while IFS= read -r f; do
+    is_appimage "$f" || continue
+    age="$(days_old "$f")"
+    if [ "$age" -ge 90 ]; then
+      printf '%s  (%s, %s days old - check for a new version)\n' "$f" "$(human_size "$f")" "$age"
+    else
+      printf '%s  (%s, %s days old)\n' "$f" "$(human_size "$f")" "$age"
+    fi
+  done >"$tmp"
+
+  C_APPIMG="$(wc -l <"$tmp")"
+  if [ "$C_APPIMG" -eq 0 ]; then ok "Nothing found."; rm -f "$tmp"; return; fi
+  warn "Download new versions of these from their web sites:"
+  list_items <"$tmp"
+  rm -f "$tmp"
+}
+
+# ---------------------------------------------------------------------------
+# [4/5] Data left behind by package managers (Flatpak, Snap)
+# A manager only removes what IT installed. Data it made later can stay.
+# ---------------------------------------------------------------------------
+C_MGR=0
+scan_managers() {
+  section 4 "Data left behind by package managers"
+  local tmp d n
+  tmp="$(mktemp)"
+
+  # Flatpak data, but the flatpak program is gone
+  if ! have flatpak; then
+    for d in /var/lib/flatpak "$REAL_HOME/.local/share/flatpak" "$REAL_HOME/.var/app"; do
+      [ -d "$d" ] || continue
+      printf '%s  (%s)  flatpak is not installed. No manager owns this. Safe: rm -r\n' \
+        "$d" "$(human_size "$d")" >>"$tmp"
+    done
+  fi
+
+  if have snap; then
+    # ~/snap/<name> folders of snaps that are not installed any more
+    local installed
+    installed="$(snap list 2>/dev/null | awk 'NR>1 {print $1}')"
+    for d in "$REAL_HOME"/snap/*/; do
+      [ -d "$d" ] || continue
+      n="$(basename "$d")"
+      printf '%s\n' "$installed" | grep -q -x -F -- "$n" && continue
+      printf '%s  (%s)  snap "%s" is not installed. Safe: rm -r\n' \
+        "${d%/}" "$(human_size "$d")" "$n" >>"$tmp"
+    done
+    # snapshots that were never finished (snapd does not know them)
+    if [ -r /var/lib/snapd/snapshots ] && [ -x /var/lib/snapd/snapshots ]; then
+      find /var/lib/snapd/snapshots -maxdepth 1 -type f -name '*.zip.*' 2>/dev/null | while IFS= read -r d; do
+        printf '%s  (%s)  broken snapshot. snapd does not know it. Safe: sudo rm\n' \
+          "$d" "$(human_size "$d")"
+      done >>"$tmp"
+    else
+      NEED_ROOT=1
+    fi
+  elif [ -d /var/lib/snapd ]; then
+    printf '%s  (%s)  snapd is not installed. Check before you delete.\n' \
+      /var/lib/snapd "$(human_size /var/lib/snapd)" >>"$tmp"
+  fi
+
+  C_MGR="$(wc -l <"$tmp")"
+  if [ "$C_MGR" -eq 0 ]; then ok "Nothing found."
+  else
+    warn "Nobody tracks these any more:"
+    list_items <"$tmp"
+  fi
+  rm -f "$tmp"
+
+  # Good to know: old snap revisions are kept on purpose (for "snap revert").
+  if have snap; then
+    local disabled
+    disabled="$(snap list --all 2>/dev/null | awk 'NR>1 && $NF ~ /disabled/ {print $1 " (rev " $3 ")"}')"
+    if [ -n "$disabled" ]; then
+      tip "Info: $(printf '%s\n' "$disabled" | wc -l) old snap revision(s) are kept for 'snap revert'. snapd manages them. Do not delete by hand."
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# [5/5] Files in /usr that no package owns
+# ---------------------------------------------------------------------------
+C_USR=0
+C_HIDDEN=0
+scan_usr() {
+  local owned="$1" roots="/usr" title="Files in /usr that no package owns"
+  if [ "${FULL:-0}" = 1 ]; then roots="/usr /etc"; title="Files in /usr and /etc that no package owns"; fi
+  section 5 "$title"
+  local found all untracked
+  found="$(mktemp)"; all="$(mktemp)"; untracked="$(mktemp)"
+
+  # shellcheck disable=SC2086
+  find $roots -xdev \( -path /usr/local -prune \) -o \( -type f -o -type l \) -print 2>/dev/null \
+    | LC_ALL=C sort -u >"$found"
+  LC_ALL=C comm -23 "$found" "$owned" >"$all"
+  if [ "${FULL:-0}" = 1 ]; then
+    cp "$all" "$untracked"
+  else
+    filter_untracked "$all" "$owned" >"$untracked"
+  fi
+
+  C_USR="$(wc -l <"$untracked")"
+  C_HIDDEN=$(( $(wc -l <"$all") - C_USR ))
+  if [ "$C_USR" -eq 0 ]; then ok "Nothing found."
+  else
+    warn "$C_USR file(s). Biggest groups:"
+    awk -F/ '{ print "/" $2 "/" $3 "/" $4 }' "$untracked" | sort | uniq -c | sort -rn \
+      | awk '{ printf "%6d  %s\n", $1, $2 }' | head -n "$SHOW" | while IFS= read -r l; do out "  $l"; done
+    rep ""; rep "  All files:"
+    sed 's/^/    /' "$untracked" >>"$REPORT_TMP"
+    tip "Who put them there? Check: dpkg -S <file>   (no answer = no package)"
+    if grep -q -E '^/(usr/share|etc/apt)/keyrings/' "$untracked"; then
+      tip "Files in keyrings/ are keys of third-party apt repos. Keep them while you use those repos."
+    fi
+  fi
+  if [ "${FULL:-0}" = 1 ]; then
+    tip "Full mode: caches, links made by packages and /etc files are shown too. Many are normal."
+  elif [ "$C_HIDDEN" -gt 0 ]; then
+    tip "$C_HIDDEN normal system file(s) hidden (caches, links made by packages). See all: orphunt --full"
+  fi
+  rm -f "$found" "$all" "$untracked"
+}
+
+# ===========================================================================
+# Self update
+#
+# The same idea as apt:
+#   SHA256SUMS      = the list with the hash of the new file   (like Packages)
+#   SHA256SUMS.asc  = a signature for that list                (like InRelease)
+#   trusted.gpg     = the key we trust, saved at install time  (like Signed-By)
+#
+# Rules:
+#   1. Download only from UPDATE_HOST/REPO, only HTTPS, no redirects.
+#   2. The list must have a good signature from the trusted key.
+#   3. The new version must be higher than ours (no downgrades).
+#   4. The new file must match the signed hash.
+#   5. Keep the old version, so --rollback can bring it back.
+# ===========================================================================
+fetch() {
+  curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-redirs 0 \
+       --connect-timeout 5 --max-time 20 --max-filesize 2000000 -o "$2" -- "$1"
+}
+
+version_gt() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+}
+
+self_path() { readlink -f -- "${BASH_SOURCE[0]}"; }
+
+WHY=""
+update_ready() {
+  local self; self="$(self_path)"
+  if [ "$EUID" -eq 0 ]; then WHY="orphunt never updates itself as root."; return 1; fi
+  if [[ "$REPO" == CHANGE_ME/* ]] || ! [[ "$REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]]; then
+    WHY="REPO is not set in the script."; return 1
+  fi
+  local t
+  for t in curl gpgv sha256sum; do
+    have "$t" || { WHY="'$t' is missing."; return 1; }
+  done
+  if [ ! -r "$KEYRING" ]; then WHY="No trusted key. Run install.sh again."; return 1; fi
+  if [ ! -w "$self" ] || [ ! -w "$(dirname "$self")" ]; then WHY="Cannot write $self."; return 1; fi
+  return 0
+}
+
+# do_update auto|manual  ->  0 = updated, 1 = no new version, 2 = error
+do_update() {
+  local mode="$1" self tmp base new_ver new_hash got held=""
+  self="$(self_path)"
+  tmp="$(mktemp -d)" || return 2
+  base="$UPDATE_HOST/$REPO/$BRANCH"
+
+  if ! fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null \
+     || ! fetch "$base/SHA256SUMS.asc" "$tmp/SHA256SUMS.asc" 2>/dev/null; then
+    [ "$mode" = manual ] && err "Could not download the update list. Are you online?"
+    rm -rf "$tmp"; return 2
+  fi
+
+  if ! gpgv --keyring "$KEYRING" "$tmp/SHA256SUMS.asc" "$tmp/SHA256SUMS" >/dev/null 2>&1; then
+    err "BAD SIGNATURE on the update list. Update refused."
+    rm -rf "$tmp"; return 2
+  fi
+
+  new_ver="$(sed -n 's/^# orphunt version \([0-9][0-9.]*\)$/\1/p' "$tmp/SHA256SUMS" | head -n 1)"
+  new_hash="$(awk 'length($1)==64 && $2=="orphunt" {print $1}' "$tmp/SHA256SUMS" | head -n 1)"
+  if ! [[ "$new_ver" =~ ^[0-9]+(\.[0-9]+)*$ ]] || ! [[ "$new_hash" =~ ^[0-9a-f]{64}$ ]]; then
+    err "The update list is not in the right format. Update refused."
+    rm -rf "$tmp"; return 2
+  fi
+
+  if ! version_gt "$new_ver" "$VERSION"; then
+    [ "$mode" = manual ] && ok "You have the latest version ($VERSION)."
+    rm -rf "$tmp"; return 1
+  fi
+
+  [ -r "$STATE_DIR/hold" ] && held="$(cat "$STATE_DIR/hold")"
+  if [ "$mode" = auto ] && [ "$new_ver" = "$held" ]; then
+    rm -rf "$tmp"; return 1   # you rolled back from this version; skip it
+  fi
+
+  if ! fetch "$base/orphunt" "$tmp/orphunt" 2>/dev/null; then
+    err "Could not download the new version."
+    rm -rf "$tmp"; return 2
+  fi
+
+  got="$(sha256sum "$tmp/orphunt" | awk '{print $1}')"
+  if [ "$got" != "$new_hash" ]; then
+    err "HASH MISMATCH. The file is not the one that was signed. Update refused."
+    rm -rf "$tmp"; return 2
+  fi
+  if ! bash -n "$tmp/orphunt" 2>/dev/null || ! grep -q "^VERSION=\"$new_ver\"\$" "$tmp/orphunt"; then
+    err "The new file looks broken. Update refused."
+    rm -rf "$tmp"; return 2
+  fi
+
+  # Keep the old version, then swap in one step (mv is atomic).
+  mkdir -p "$STATE_DIR"
+  cp -p -- "$self" "$STATE_DIR/orphunt.prev"
+  cp -- "$tmp/orphunt" "$(dirname "$self")/.orphunt.new.$$"
+  chmod 755 "$(dirname "$self")/.orphunt.new.$$"
+  mv -f -- "$(dirname "$self")/.orphunt.new.$$" "$self"
+  rm -f "$STATE_DIR/hold"
+  rm -rf "$tmp"
+  ok "Updated: $VERSION -> $new_ver  (old version kept: orphunt --rollback)"
+  return 0
+}
+
+auto_update() {
+  [ "${NO_UPDATE:-0}" = 1 ] && return 0
+  [ -n "${ORPHUNT_NO_UPDATE:-}" ] && return 0
+  update_ready || return 0
+  local stamp="$STATE_DIR/last-check" now last=0
+  now="$(date +%s)"
+  [ -r "$stamp" ] && last="$(cat "$stamp" 2>/dev/null || echo 0)"
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  [ $((now - last)) -lt "$CHECK_EVERY_SECONDS" ] && return 0
+  mkdir -p "$STATE_DIR" && echo "$now" >"$stamp"
+  info "Checking for a new version..."
+  if do_update auto; then
+    # Run the new version right away, with the same options.
+    ORPHUNT_LIB=0 exec "$(self_path)" --no-update "$@"
+  fi
+  return 0
+}
+
+do_rollback() {
+  local self prev
+  self="$(self_path)"
+  prev="$STATE_DIR/orphunt.prev"
+  if [ ! -f "$prev" ]; then err "No old version found. Nothing to roll back."; return 1; fi
+  if ! bash -n "$prev" 2>/dev/null; then err "The old version looks broken. Rollback refused."; return 1; fi
+  local old_ver
+  old_ver="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$prev" | head -n 1)"
+  cp -- "$prev" "$(dirname "$self")/.orphunt.old.$$"
+  chmod 755 "$(dirname "$self")/.orphunt.old.$$"
+  mv -f -- "$(dirname "$self")/.orphunt.old.$$" "$self"
+  echo "$VERSION" >"$STATE_DIR/hold"
+  ok "Rolled back: $VERSION -> $old_ver"
+  tip "Automatic updates will skip $VERSION. A newer version will still come. 'orphunt --update' forces it."
+}
+
+# ===========================================================================
+# Main
+# ===========================================================================
+usage() {
+  cat <<EOF
+orphunt $VERSION - find files that no package manager owns
+
+Usage: orphunt [option]
+
+  (no option)     Scan the system and save a report
+  --full          Also scan /etc and show cache files (more noise)
+  --update        Check for a new version now
+  --rollback      Go back to the version before the last update
+  --no-update     Do not check for updates this time
+  --version       Show the version
+  --help          Show this help
+
+orphunt only looks. It never deletes anything.
+Report file: $REPORT
+EOF
+}
+
+NEED_ROOT=0
+main() {
+  FULL=0; NO_UPDATE=0
+  local a
+  for a in "$@"; do
+    case "$a" in
+      -h|--help)    usage; return 0 ;;
+      -V|--version) echo "orphunt $VERSION"; return 0 ;;
+      --update)
+        if ! update_ready; then err "Update is not possible: $WHY"; return 1; fi
+        rm -f "$STATE_DIR/hold"
+        do_update manual; [ $? -eq 2 ] && return 1; return 0 ;;
+      --rollback)   do_rollback; return $? ;;
+      --full)       FULL=1 ;;
+      --no-update)  NO_UPDATE=1 ;;
+      *) err "Unknown option: $a"; usage >&2; return 2 ;;
+    esac
+  done
+
+  if ! have dpkg-query; then err "orphunt needs dpkg (Debian, Ubuntu and friends)."; return 1; fi
+
+  auto_update "$@"
+
+  REPORT_TMP="$(mktemp)"
+  OWNED="$(mktemp)"
+  trap 'rm -f "$REPORT_TMP" "$OWNED"' EXIT
+
+  outc "$B" "orphunt $VERSION - find files that no package manager owns"
+  rep "Date: $(date '+%Y-%m-%d %H:%M')   User: $REAL_USER   Host: $(hostname)"
+  info "Reading the dpkg file list..."
+  build_owned_list >"$OWNED"
+
+  scan_rc
+  scan_hand "$OWNED"
+  scan_appimages
+  scan_managers
+  info "Scanning /usr (this can take a minute)..."
+  scan_usr "$OWNED"
+
+  out ""
+  outc "$B" "Summary"
+  out "  Leftover packages: $C_RC   Hand installs: $C_HAND   AppImages: $C_APPIMG"
+  out "  Manager leftovers: $C_MGR   Untracked files in /usr: $C_USR"
+  out "  orphunt only looks. It never deletes anything."
+  if [ "$NEED_ROOT" = 1 ] && [ "$EUID" -ne 0 ]; then
+    tip "Some folders need root. For a full scan: sudo $(self_path) --no-update"
+  fi
+
+  if cp -- "$REPORT_TMP" "$REPORT" 2>/dev/null; then
+    [ "$EUID" -eq 0 ] && chown "$REAL_USER": "$REPORT" 2>/dev/null
+    out "  Report: $REPORT"
+  else
+    err "Could not write the report to $REPORT"
+  fi
+  return 0
+}
+
+# Tests load this file with ORPHUNT_LIB=1 to call the functions one by one.
+if [ "${ORPHUNT_LIB:-0}" != 1 ]; then
+  main "$@"
+fi
